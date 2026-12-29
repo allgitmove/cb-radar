@@ -2,9 +2,13 @@ name: Daily Convertible Bond Update & Deploy
 
 on:
   schedule:
-    # Beijing Time 15:35 (UTC 07:35) and 20:30 (UTC 12:30), Monday to Friday
-    - cron: '35 7 * * 1-5'
-    - cron: '30 12 * * 1-5'
+    # Off-peak odd minutes avoid GitHub Actions top-of-hour / half-hour drops.
+    # All times below are UTC (Beijing Time = UTC + 8), Monday to Friday:
+    - cron: '17 4 * * 1-5'    # 12:17 CST (午盘休市后)
+    - cron: '18 7 * * 1-5'    # 15:18 CST (收盘后主抓取)
+    - cron: '47 7 * * 1-5'    # 15:47 CST (收盘后双保险补抓)
+    - cron: '19 12 * * 1-5'   # 20:19 CST (晚间公告高峰主抓取)
+    - cron: '43 13 * * 1-5'   # 21:43 CST (晚间公告兜底补抓)
   workflow_dispatch:
 
 permissions:
@@ -34,7 +38,7 @@ jobs:
           git config user.name "cb-radar-bot"
           git config user.email "bot@users.noreply.github.com"
           git add dist/
-          git diff --staged --quiet || git commit -m "chore: daily cb data $(date +'%Y-%m-%d %H:%M')"
+          git diff --staged --quiet || git commit -m "chore: auto cb data $(TZ=Asia/Shanghai date +'%Y-%m-%d %H:%M')"
           git push || true
 
       - name: Deploy dist/ to Netlify (when secrets are set)
@@ -45,5 +49,5 @@ jobs:
           if [ -n "$NETLIFY_AUTH_TOKEN" ] && [ -n "$NETLIFY_SITE_ID" ]; then
             npx --yes netlify-cli deploy --prod --dir=./dist --message "Auto daily update"
           else
-            echo "NETLIFY_AUTH_TOKEN not set; skipping direct CLI deploy (Git-linked Netlify auto-deploys on push)."
+            echo "NETLIFY_AUTH_TOKEN not set; Git-linked Netlify auto-deploys on push."
           fi
