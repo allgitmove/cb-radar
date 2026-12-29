@@ -1,3 +1,7 @@
 [build]
   publish = "dist"
-  command = "echo 'Publishing static CB Radar dist/'"
+  command = "echo 'Publishing static CB Radar dist/ + Netlify Functions'"
+
+[functions]
+  directory = "netlify/functions"
+  node_bundler = "esbuild"

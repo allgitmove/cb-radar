@@ -213,6 +213,9 @@
     compact: localStorage.getItem(DENSITY_KEY) === "1",
     draftRule: null,
     rankedBonds: [],
+    holderBaseline: {},
+    inflowBaseline: {},
+    liveRefreshing: false,
     editingBondCode: null,
     pollTimer: null,
   };
@@ -437,6 +440,7 @@
         $("adminBtn").hidden = false;
         $("adminBtnLabel").textContent = state.isAdmin ? "后台设置" : "管理";
         $("adminRefreshBtn").hidden = !state.isAdmin;
+        $("liveRefreshBtn").hidden = true;
         $("aiAnalyzeBtn").hidden = !state.isAdmin;
 
         if (m.running) {
@@ -472,14 +476,138 @@
       } else {
         $("siteNoticeBar").hidden = true;
       }
-      // Hide server-only admin controls on static site for a super clean visitor experience
+      // Static / Netlify Mode: show one-click live refresh button, hide server-only admin controls
       $("adminBtn").hidden = true;
       $("adminRefreshBtn").hidden = true;
+      $("liveRefreshBtn").hidden = false;
       $("aiAnalyzeBtn").hidden = true;
       $("sourceFooterText").textContent =
-        "免费静态云端托管（每日定时自动更新）· 标注与自定义排序仅存本机浏览器，互不干扰 · 点击任意行展开详情与标注抽屉";
+        "支持右上角一键实时刷新 · 每日自动保留历史快照 · 标注与自定义排序仅存本机浏览器 · 点击任意行查看详情与标注";
     } catch {
       // Ignore
+    }
+  }
+
+  function cacheHolderBaseline(snap) {
+    if (!snap?.bonds?.length) return;
+    for (const b of snap.bonds) {
+      if (b.holder_report_date) {
+        state.holderBaseline[b.bond_code] = {
+          holder_report_date: b.holder_report_date,
+          major_hold_amt: b.major_hold_amt || 0,
+          major_hold_ratio: b.major_hold_ratio || 0,
+          major_holders: b.major_holders || [],
+          top10_hold_amt: b.top10_hold_amt ?? null,
+          top10_hold_ratio: b.top10_hold_ratio ?? null,
+        };
+      }
+      if (b.net_inflow_wan !== null && b.net_inflow_wan !== undefined) {
+        state.inflowBaseline[b.bond_code] = {
+          trade_date: snap.trade_date,
+          net_inflow_wan: b.net_inflow_wan,
+          net_inflow_ratio: b.net_inflow_ratio,
+        };
+      }
+    }
+  }
+
+  function mergeBaselineIntoLiveSnapshot(liveSnap) {
+    if (!liveSnap?.bonds?.length) return liveSnap;
+    let majorDeducted = 0;
+    for (const b of liveSnap.bonds) {
+      const hb = state.holderBaseline[b.bond_code];
+      const rem = b.remaining_scale;
+      if (hb && rem !== null && rem !== undefined) {
+        const majorAmt = Math.min(hb.major_hold_amt || 0, rem);
+        b.holder_report_date = hb.holder_report_date;
+        b.major_hold_amt = hb.major_hold_amt;
+        b.major_hold_ratio = hb.major_hold_ratio;
+        b.major_holders = hb.major_holders;
+        b.top10_hold_amt = hb.top10_hold_amt;
+        b.top10_hold_ratio = hb.top10_hold_ratio;
+        b.actual_float_scale = Math.round(Math.max(0, rem - majorAmt) * 1000) / 1000;
+        if (hb.top10_hold_amt !== null) {
+          b.non_top10_float_scale = Math.round(Math.max(0, rem - Math.min(hb.top10_hold_amt, rem)) * 1000) / 1000;
+        }
+        b.actual_float_source =
+          majorAmt > 0.001
+            ? `已扣大股东${Number(hb.major_hold_ratio).toFixed(1)}%(${hb.holder_report_date})`
+            : `大股东未持仓(${hb.holder_report_date})`;
+        if (majorAmt > 0.001) majorDeducted++;
+      }
+      // If live quote used fallback without net_inflow on same trading day, retain baseline inflow
+      if (b.net_inflow_wan === null || b.net_inflow_wan === undefined) {
+        const ib = state.inflowBaseline[b.bond_code];
+        if (ib && ib.trade_date === liveSnap.trade_date) {
+          b.net_inflow_wan = ib.net_inflow_wan;
+          b.net_inflow_ratio = ib.net_inflow_ratio;
+        }
+      }
+    }
+    if (liveSnap.source_meta) {
+      liveSnap.source_meta.major_deducted_count = majorDeducted;
+    }
+    return liveSnap;
+  }
+
+  async function triggerLiveRefresh() {
+    if (state.liveRefreshing) return;
+    const btn = $("liveRefreshBtn");
+    state.liveRefreshing = true;
+    btn.disabled = true;
+    btn.textContent = "抓取中...";
+    $("marketPulse").textContent = "正在实时抓取全市场行情...";
+
+    try {
+      const res = await apiGet("/.netlify/functions/refresh");
+      if (!res?.ok || !res.snapshot?.bonds?.length) {
+        throw new Error(res?.error || "未获取到最新数据");
+      }
+      const mergedSnap = mergeBaselineIntoLiveSnapshot(res.snapshot);
+      state.snapshot = mergedSnap;
+      state.selectedDate = mergedSnap.trade_date;
+
+      // Ensure today's date appears at top of date selector
+      const filteredDates = (state.dates || []).filter((d) => d.trade_date !== mergedSnap.trade_date);
+      state.dates = [
+        {
+          trade_date: mergedSnap.trade_date,
+          fetched_at: mergedSnap.fetched_at,
+          total_market_count: mergedSnap.total_market_count,
+        },
+        ...filteredDates,
+      ];
+
+      if (Array.isArray(res.announcements) && res.announcements.length) {
+        state.announcements = res.announcements;
+      }
+
+      try {
+        sessionStorage.setItem("cb_radar_live_snap_v1", JSON.stringify({
+          snapshot: mergedSnap,
+          announcements: state.announcements,
+        }));
+      } catch {
+        // Ignore sessionStorage quota limits
+      }
+
+      renderDateSelect();
+      renderRuleBar();
+      renderBondsView();
+      renderAnnouncementsView();
+      updateAnnRiskBadge();
+
+      const secStr = res.elapsed_ms ? `（${(res.elapsed_ms / 1000).toFixed(1)}秒）` : "";
+      showToast(`已实时更新 ${mergedSnap.bonds.length} 只可转债${res.cached ? "（15秒缓存）" : secStr}`);
+    } catch (e) {
+      showToast("实时刷新失败：" + e.message, 4000);
+      if (state.snapshot) {
+        $("marketPulse").textContent = `${state.snapshot.trade_date} · 更新 ${state.snapshot.fetched_at.slice(11, 16)}`;
+      }
+    } finally {
+      state.liveRefreshing = false;
+      btn.disabled = false;
+      btn.textContent = "刷新最新数据";
     }
   }
 
@@ -500,7 +628,25 @@
     }
     state.dates = data.dates || [];
     state.snapshot = data.snapshot || null;
-    if (state.snapshot) state.selectedDate = state.snapshot.trade_date;
+    if (state.snapshot) {
+      state.selectedDate = state.snapshot.trade_date;
+      cacheHolderBaseline(state.snapshot);
+    }
+    // In static mode on initial load, if user already refreshed live in this session for today, restore it
+    if (state.staticMode && !dateStr) {
+      try {
+        const cached = JSON.parse(sessionStorage.getItem("cb_radar_live_snap_v1") || "null");
+        if (cached?.snapshot?.fetched_at && (!state.snapshot || cached.snapshot.fetched_at > state.snapshot.fetched_at)) {
+          state.snapshot = cached.snapshot;
+          state.selectedDate = cached.snapshot.trade_date;
+          if (Array.isArray(cached.announcements) && cached.announcements.length) {
+            state.announcements = cached.announcements;
+          }
+        }
+      } catch {
+        // Ignore
+      }
+    }
     renderDateSelect();
     renderRuleBar();
     renderBondsView();
@@ -1498,6 +1644,8 @@
         showToast("保存失败：" + e.message, 3500);
       }
     });
+
+    $("liveRefreshBtn").addEventListener("click", triggerLiveRefresh);
 
     $("adminRefreshBtn").addEventListener("click", async () => {
       try {
