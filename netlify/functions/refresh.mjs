@@ -140,43 +140,49 @@ async function fetchQuotes() {
     const seen = new Set();
     const bonds = [];
     let total = 0;
-    for (const pn of [1, 2, 3, 4]) {
-      if (pn > 1) await new Promise((r) => setTimeout(r, 120));
-      const res = await fetchJson(
-        `https://push2.eastmoney.com/api/qt/clist/get?pn=${pn}&pz=100&po=1&np=1&ut=bd1d9ddb04089700cf9c27f6f7426281&fltt=2&invt=2&fid=f5&fs=b:MK0354&fields=${fields}`,
-        { headers: { Referer: "https://quote.eastmoney.com/" } },
-        4500
-      ).catch(() => null);
-      if (!res?.data?.diff?.length) break;
-      if (!total && res.data.total) total = toInt(res.data.total, 0);
-      for (const r of res.data.diff) {
-        const code = String(r.f12 || "").trim();
-        if (!code || seen.has(code)) continue;
-        seen.add(code);
-        const price = toFloat(r.f2);
-        const fmv = toFloat(r.f20);
-        const netInf = toFloat(r.f62);
-        bonds.push({
-          bond_code: code,
-          market: toInt(r.f13, 0),
-          bond_name: String(r.f14 || "").trim(),
-          price,
-          change_pct: toFloat(r.f3),
-          volume: toInt(r.f5, 0),
-          amount_wan: Math.round(((toFloat(r.f6) || 0) / 1e4) * 100) / 100,
-          turnover_rt: toFloat(r.f8),
-          net_inflow_wan: netInf !== null ? Math.round((netInf / 1e4) * 100) / 100 : null,
-          net_inflow_ratio: toFloat(r.f184),
-          convert_price: toFloat(r.f235),
-          convert_value: toFloat(r.f236),
-          premium_rt: toFloat(r.f237),
-          stock_price_em: toFloat(r.f229),
-          stock_change_pct: toFloat(r.f230),
-          stock_code_em: String(r.f232 || "").trim(),
-          stock_name_em: String(r.f234 || "").trim(),
-          est_remaining_em:
-            fmv && price && price > 0 ? Math.round(((fmv / price) * 100) / 1e5) / 1e3 : null,
-        });
+    // Fetch in 2 gentle parallel pairs ([1,2] then [3,4]) to cut cross-ocean latency in half without bursting
+    for (const pair of [[1, 2], [3, 4]]) {
+      const results = await Promise.all(
+        pair.map((pn) =>
+          fetchJson(
+            `https://push2.eastmoney.com/api/qt/clist/get?pn=${pn}&pz=100&po=1&np=1&ut=bd1d9ddb04089700cf9c27f6f7426281&fltt=2&invt=2&fid=f5&fs=b:MK0354&fields=${fields}`,
+            { headers: { Referer: "https://quote.eastmoney.com/" } },
+            4500
+          ).catch(() => null)
+        )
+      );
+      for (const res of results) {
+        if (!res?.data?.diff?.length) continue;
+        if (!total && res.data.total) total = toInt(res.data.total, 0);
+        for (const r of res.data.diff) {
+          const code = String(r.f12 || "").trim();
+          if (!code || seen.has(code)) continue;
+          seen.add(code);
+          const price = toFloat(r.f2);
+          const fmv = toFloat(r.f20);
+          const netInf = toFloat(r.f62);
+          bonds.push({
+            bond_code: code,
+            market: toInt(r.f13, 0),
+            bond_name: String(r.f14 || "").trim(),
+            price,
+            change_pct: toFloat(r.f3),
+            volume: toInt(r.f5, 0),
+            amount_wan: Math.round(((toFloat(r.f6) || 0) / 1e4) * 100) / 100,
+            turnover_rt: toFloat(r.f8),
+            net_inflow_wan: netInf !== null ? Math.round((netInf / 1e4) * 100) / 100 : null,
+            net_inflow_ratio: toFloat(r.f184),
+            convert_price: toFloat(r.f235),
+            convert_value: toFloat(r.f236),
+            premium_rt: toFloat(r.f237),
+            stock_price_em: toFloat(r.f229),
+            stock_change_pct: toFloat(r.f230),
+            stock_code_em: String(r.f232 || "").trim(),
+            stock_name_em: String(r.f234 || "").trim(),
+            est_remaining_em:
+              fmv && price && price > 0 ? Math.round(((fmv / price) * 100) / 1e5) / 1e3 : null,
+          });
+        }
       }
       if (total && bonds.length >= total) break;
     }
@@ -559,11 +565,13 @@ export async function runLiveRefresh() {
   const { date: todayStr, datetime: nowStr } = nowBeijing();
   const t0 = Date.now();
 
-  const [quotesRes, redeemRes, adjustRes, metaRes] = await Promise.allSettled([
+  // Run all 5 upstream sources in parallel to stay comfortably under Netlify's 10s limit (~3-4s total)
+  const [quotesRes, redeemRes, adjustRes, metaRes, annRes] = await Promise.allSettled([
     fetchQuotes(),
     fetchJisiluRedeem(todayStr),
     fetchJisiluAdjust(),
     fetchEastmoneyMeta(),
+    fetchAnnouncements({}),
   ]);
 
   if (quotesRes.status !== "fulfilled" || !quotesRes.value.bonds.length) {
@@ -574,24 +582,26 @@ export async function runLiveRefresh() {
   const redeemMap = redeemRes.status === "fulfilled" ? redeemRes.value : {};
   const adjustMap = adjustRes.status === "fulfilled" ? adjustRes.value : {};
   const metaMap = metaRes.status === "fulfilled" ? metaRes.value : {};
+  const anns = annRes.status === "fulfilled" ? annRes.value : [];
 
   const active = rawBonds.filter((b) => b.price !== null && b.price > 0);
-  const bondToStock = {};
+  const stockToBond = {};
   const missingStkCodes = [];
   for (const b of active) {
     const rd = redeemMap[b.bond_code] || {};
     const mt = metaMap[b.bond_code] || {};
     const sc = b.stock_code_em || rd.stock_code || mt.stock_code || "";
-    const sn = b.stock_name_em || rd.stock_name || mt.stock_name || "";
-    bondToStock[b.bond_code] = [sc, b.bond_name, sn];
+    if (sc) stockToBond[sc] = [b.bond_code, b.bond_name];
     if (sc && b.stock_change_pct === null) missingStkCodes.push(sc);
   }
+  // Backfill bond_code on announcements if Eastmoney only returned stock_code
+  for (const a of anns) {
+    if (!a.bond_code && a.stock_code && stockToBond[a.stock_code]) {
+      [a.bond_code, a.bond_name] = stockToBond[a.stock_code];
+    }
+  }
 
-  // Parallel: announcements + missing stock change% batch (if Sina fallback)
-  const [anns, stockMap] = await Promise.all([
-    fetchAnnouncements(bondToStock).catch(() => []),
-    missingStkCodes.length ? fetchStockQuotesBatch(missingStkCodes) : Promise.resolve({}),
-  ]);
+  const stockMap = missingStkCodes.length ? await fetchStockQuotesBatch(missingStkCodes) : {};
 
   const cutoffMs = Date.parse(`${todayStr}T00:00:00Z`) - 10 * 86400000;
   const cutoffStr = new Date(cutoffMs).toISOString().slice(0, 10);
