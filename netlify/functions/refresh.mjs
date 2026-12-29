@@ -132,105 +132,111 @@ async function fetchTextGBK(url, extraHeaders = {}, timeoutMs = 7000) {
   }
 }
 
-// 1. Realtime Quotes (Eastmoney push2 primary -> Sina fallback)
-async function fetchQuotes() {
+// 1. Realtime Quotes (Race Eastmoney push2 + Sina in parallel; merge partial EM inflow if needed)
+async function fetchEastmoneyPush2() {
   const fields =
     "f2,f3,f5,f6,f8,f12,f13,f14,f20,f62,f184,f227,f229,f230,f232,f234,f235,f236,f237";
-  const fetchEmPage = (pn, timeoutMs = 3200) =>
-    fetchJson(
-      `https://push2.eastmoney.com/api/qt/clist/get?pn=${pn}&pz=100&po=1&np=1&ut=bd1d9ddb04089700cf9c27f6f7426281&fltt=2&invt=2&fid=f5&fs=b:MK0354&fields=${fields}`,
-      { headers: { Referer: "https://quote.eastmoney.com/" } },
-      timeoutMs
-    ).catch(() => null);
+  const hosts = ["push2.eastmoney.com", "82.push2.eastmoney.com"];
+  const deadline = Date.now() + 6500;
+  let lastErr = "";
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-  try {
-    // Step A: Fetch page 1 first (warms TLS/keep-alive and reveals exact total count)
-    let p1 = await fetchEmPage(1, 3500);
-    if (!p1?.data?.diff?.length) {
-      await sleep(200);
-      p1 = await fetchEmPage(1, 3000);
+  const fetchEmPage = async (pn, host) => {
+    const left = deadline - Date.now();
+    if (left < 700) return null;
+    try {
+      return await fetchJson(
+        `https://${host}/api/qt/clist/get?pn=${pn}&pz=100&po=1&np=1&ut=bd1d9ddb04089700cf9c27f6f7426281&fltt=2&invt=2&fid=f5&fs=b:MK0354&fields=${fields}`,
+        { headers: { Referer: "https://quote.eastmoney.com/" } },
+        Math.min(4000, left)
+      );
+    } catch (e) {
+      lastErr = `${host}:p${pn}:${e?.name || "err"}:${String(e?.message || "").slice(0, 40)}`;
+      return null;
     }
+  };
 
-    if (p1?.data?.diff?.length) {
-      const total = toInt(p1.data.total, 0);
-      const totalPages = Math.min(5, Math.max(1, Math.ceil((total || 320) / 100)));
-      const pageResults = new Map([[1, p1]]);
-
-      // Step B: Stagger remaining pages (250ms apart) so they overlap without triggering anti-burst drops
-      const restPages = [];
-      for (let pn = 2; pn <= totalPages; pn++) restPages.push(pn);
-      if (restPages.length) {
-        const restRes = await Promise.all(
-          restPages.map(async (pn, i) => {
-            if (i > 0) await sleep(i * 250);
-            return [pn, await fetchEmPage(pn, 3200)];
-          })
-        );
-        const failedPages = [];
-        for (const [pn, res] of restRes) {
-          if (res?.data?.diff?.length) pageResults.set(pn, res);
-          else failedPages.push(pn);
-        }
-        // Step C: Retry any single dropped page gently
-        for (const pn of failedPages) {
-          await sleep(180);
-          const retryRes = await fetchEmPage(pn, 2800);
-          if (retryRes?.data?.diff?.length) pageResults.set(pn, retryRes);
-        }
-      }
-
-      const seen = new Set();
-      const bonds = [];
-      for (let pn = 1; pn <= totalPages; pn++) {
-        const res = pageResults.get(pn);
-        if (!res?.data?.diff?.length) continue;
-        for (const r of res.data.diff) {
-          const code = String(r.f12 || "").trim();
-          if (!code || seen.has(code)) continue;
-          seen.add(code);
-          const price = toFloat(r.f2);
-          const fmv = toFloat(r.f20);
-          const netInf = toFloat(r.f62);
-          bonds.push({
-            bond_code: code,
-            market: toInt(r.f13, 0),
-            bond_name: String(r.f14 || "").trim(),
-            price,
-            change_pct: toFloat(r.f3),
-            volume: toInt(r.f5, 0),
-            amount_wan: Math.round(((toFloat(r.f6) || 0) / 1e4) * 100) / 100,
-            turnover_rt: toFloat(r.f8),
-            net_inflow_wan: netInf !== null ? Math.round((netInf / 1e4) * 100) / 100 : null,
-            net_inflow_ratio: toFloat(r.f184),
-            convert_price: toFloat(r.f235),
-            convert_value: toFloat(r.f236),
-            premium_rt: toFloat(r.f237),
-            stock_price_em: toFloat(r.f229),
-            stock_change_pct: toFloat(r.f230),
-            stock_code_em: String(r.f232 || "").trim(),
-            stock_name_em: String(r.f234 || "").trim(),
-            est_remaining_em:
-              fmv && price && price > 0 ? Math.round(((fmv / price) * 100) / 1e5) / 1e3 : null,
-          });
-        }
-      }
-      if (bonds.length >= 180) {
-        bonds.sort((a, b) => (b.volume || 0) - (a.volume || 0) || (b.amount_wan || 0) - (a.amount_wan || 0));
-        return { bonds, total: total || bonds.length, source: "eastmoney" };
-      }
-    }
-  } catch {
-    // Fallback to Sina below
+  let activeHost = hosts[0];
+  let p1 = await fetchEmPage(1, hosts[0]);
+  if (!p1?.data?.diff?.length && deadline - Date.now() >= 1800) {
+    activeHost = hosts[1];
+    p1 = await fetchEmPage(1, hosts[1]);
+  }
+  if (!p1?.data?.diff?.length) {
+    return { bonds: [], total: 0, err: lastErr || "p1_empty" };
   }
 
-  // Fallback: Sina Finance hskzz_z (parallel 5 pages)
+  const total = toInt(p1.data.total, 0);
+  const totalPages = Math.min(5, Math.max(1, Math.ceil((total || 320) / 100)));
+  const pageResults = new Map([[1, p1]]);
+
+  const restPages = [];
+  for (let pn = 2; pn <= totalPages; pn++) restPages.push(pn);
+  if (restPages.length && deadline - Date.now() >= 1000) {
+    const restRes = await Promise.all(
+      restPages.map(async (pn, i) => {
+        if (i > 0) await sleep(i * 180);
+        return [pn, await fetchEmPage(pn, activeHost)];
+      })
+    );
+    const altHost = activeHost === hosts[0] ? hosts[1] : hosts[0];
+    const failedPages = [];
+    for (const [pn, res] of restRes) {
+      if (res?.data?.diff?.length) pageResults.set(pn, res);
+      else failedPages.push(pn);
+    }
+    for (const pn of failedPages) {
+      if (deadline - Date.now() < 1000) break;
+      const retryRes = await fetchEmPage(pn, altHost);
+      if (retryRes?.data?.diff?.length) pageResults.set(pn, retryRes);
+    }
+  }
+
+  const seen = new Set();
+  const bonds = [];
+  for (let pn = 1; pn <= totalPages; pn++) {
+    const res = pageResults.get(pn);
+    if (!res?.data?.diff?.length) continue;
+    for (const r of res.data.diff) {
+      const code = String(r.f12 || "").trim();
+      if (!code || seen.has(code)) continue;
+      seen.add(code);
+      const price = toFloat(r.f2);
+      const fmv = toFloat(r.f20);
+      const netInf = toFloat(r.f62);
+      bonds.push({
+        bond_code: code,
+        market: toInt(r.f13, 0),
+        bond_name: String(r.f14 || "").trim(),
+        price,
+        change_pct: toFloat(r.f3),
+        volume: toInt(r.f5, 0),
+        amount_wan: Math.round(((toFloat(r.f6) || 0) / 1e4) * 100) / 100,
+        turnover_rt: toFloat(r.f8),
+        net_inflow_wan: netInf !== null ? Math.round((netInf / 1e4) * 100) / 100 : null,
+        net_inflow_ratio: toFloat(r.f184),
+        convert_price: toFloat(r.f235),
+        convert_value: toFloat(r.f236),
+        premium_rt: toFloat(r.f237),
+        stock_price_em: toFloat(r.f229),
+        stock_change_pct: toFloat(r.f230),
+        stock_code_em: String(r.f232 || "").trim(),
+        stock_name_em: String(r.f234 || "").trim(),
+        est_remaining_em:
+          fmv && price && price > 0 ? Math.round(((fmv / price) * 100) / 1e5) / 1e3 : null,
+      });
+    }
+  }
+  return { bonds, total: total || bonds.length, err: lastErr };
+}
+
+async function fetchSinaQuotes() {
   const pages = await Promise.all(
     [1, 2, 3, 4, 5].map((pg) =>
       fetchJson(
         `https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHQNodeDataSimple?page=${pg}&num=80&sort=volume&asc=0&node=hskzz_z`,
         { headers: { Referer: "https://vip.stock.finance.sina.com.cn/" } },
-        7000
+        6000
       ).catch(() => [])
     )
   );
@@ -265,8 +271,36 @@ async function fetchQuotes() {
       });
     }
   }
-  bonds.sort((a, b) => (b.volume || 0) - (a.volume || 0) || (b.amount_wan || 0) - (a.amount_wan || 0));
-  return { bonds, total: bonds.length, source: "sina_fallback" };
+  return bonds;
+}
+
+async function fetchQuotes() {
+  // Run Eastmoney push2 and Sina in parallel: zero sequential fallback delay!
+  const [emRes, sinaBonds] = await Promise.all([
+    fetchEastmoneyPush2().catch((e) => ({ bonds: [], total: 0, err: String(e?.message || e) })),
+    fetchSinaQuotes().catch(() => []),
+  ]);
+
+  if (emRes.bonds.length >= 250) {
+    emRes.bonds.sort((a, b) => (b.volume || 0) - (a.volume || 0) || (b.amount_wan || 0) - (a.amount_wan || 0));
+    return { bonds: emRes.bonds, total: emRes.total || emRes.bonds.length, source: "eastmoney", emErr: "" };
+  }
+
+  // If Eastmoney returned partial pages (e.g., Top 100-200 by volume), merge rich EM fields into Sina full list
+  if (emRes.bonds.length > 0 && sinaBonds.length > 0) {
+    const emMap = new Map(emRes.bonds.map((b) => [b.bond_code, b]));
+    const merged = sinaBonds.map((sb) => emMap.get(sb.bond_code) || sb);
+    merged.sort((a, b) => (b.volume || 0) - (a.volume || 0) || (b.amount_wan || 0) - (a.amount_wan || 0));
+    return { bonds: merged, total: merged.length, source: "eastmoney+sina", emErr: emRes.err };
+  }
+
+  if (emRes.bonds.length > 0) {
+    emRes.bonds.sort((a, b) => (b.volume || 0) - (a.volume || 0) || (b.amount_wan || 0) - (a.amount_wan || 0));
+    return { bonds: emRes.bonds, total: emRes.total || emRes.bonds.length, source: "eastmoney_partial", emErr: emRes.err };
+  }
+
+  sinaBonds.sort((a, b) => (b.volume || 0) - (a.volume || 0) || (b.amount_wan || 0) - (a.amount_wan || 0));
+  return { bonds: sinaBonds, total: sinaBonds.length, source: "sina_fallback", emErr: emRes.err };
 }
 
 // 2. Batch stock price & change% via Tencent Finance (when Sina fallback used)
@@ -608,7 +642,7 @@ export async function runLiveRefresh() {
     throw new Error("行情接口暂时不可用，请稍后重试");
   }
 
-  const { bonds: rawBonds, total: totalMarket, source: quoteSource } = quotesRes.value;
+  const { bonds: rawBonds, total: totalMarket, source: quoteSource, emErr } = quotesRes.value;
   const redeemMap = redeemRes.status === "fulfilled" ? redeemRes.value : {};
   const adjustMap = adjustRes.status === "fulfilled" ? adjustRes.value : {};
   const metaMap = metaRes.status === "fulfilled" ? metaRes.value : {};
@@ -750,6 +784,7 @@ export async function runLiveRefresh() {
       total_market_count: totalMarket,
       source_meta: {
         quote_source: quoteSource,
+        em_err: emErr || "",
         jisilu_redeem_ok: redeemRes.status === "fulfilled",
         jisilu_adjust_ok: adjustRes.status === "fulfilled",
         announcements_fetched: anns.length,
