@@ -207,10 +207,71 @@ def fetch_sina_realtime_fallback() -> Tuple[List[Dict[str, Any]], int]:
     return bonds, len(bonds)
 
 
+def fetch_stock_quotes_batch(stock_codes: List[str]) -> Dict[str, Tuple[Optional[float], Optional[float]]]:
+    """Batch-fetch underlying stock (price, change_pct%) via Tencent Finance with Sina fallback."""
+    codes = sorted({c.strip() for c in stock_codes if c and c.strip()})
+    if not codes:
+        return {}
+    out: Dict[str, Tuple[Optional[float], Optional[float]]] = {}
+
+    def _sym(c: str) -> str:
+        return ("sh" if c.startswith(("6", "9")) else "sz") + c
+
+    # Batch 60 stocks per request (~5 quick requests for full market)
+    for i in range(0, len(codes), 60):
+        batch = codes[i:i + 60]
+        syms = ",".join(_sym(c) for c in batch)
+        try:
+            req = urllib.request.Request(
+                f"https://qt.gtimg.cn/q={syms}",
+                headers={"User-Agent": BASE_HEADERS["User-Agent"], "Connection": "close"},
+            )
+            with urllib.request.urlopen(req, timeout=10, context=SSL_CTX) as resp:
+                txt = resp.read().decode("gbk", errors="replace")
+            for line in txt.strip().splitlines():
+                parts = line.split("~")
+                if len(parts) > 32:
+                    sc = parts[2].strip()
+                    cur = _to_float(parts[3])
+                    pct = _to_float(parts[32])
+                    if sc and (cur is not None or pct is not None):
+                        out[sc] = (cur, pct)
+            continue
+        except Exception:
+            pass
+
+        # Secondary fallback: Sina hq.sinajs.cn
+        try:
+            req = urllib.request.Request(
+                f"https://hq.sinajs.cn/list={syms}",
+                headers={
+                    "User-Agent": BASE_HEADERS["User-Agent"],
+                    "Referer": "https://finance.sina.com.cn/",
+                    "Connection": "close",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=10, context=SSL_CTX) as resp:
+                txt = resp.read().decode("gbk", errors="replace")
+            for line in txt.strip().splitlines():
+                m = re.search(r"hq_str_(?:sh|sz)(\d{6})=\"([^\"]+)\"", line)
+                if not m:
+                    continue
+                sc = m.group(1)
+                parts = m.group(2).split(",")
+                if len(parts) > 3:
+                    prev, cur = _to_float(parts[2]), _to_float(parts[3])
+                    pct = round((cur - prev) / prev * 100.0, 2) if (cur and prev and prev > 0) else None
+                    out[sc] = (cur, pct)
+        except Exception:
+            pass
+
+    return out
+
+
 def fetch_eastmoney_realtime() -> Tuple[List[Dict[str, Any]], int, str]:
     fields = (
         "f2,f3,f4,f5,f6,f7,f8,f12,f13,f14,f15,f16,f17,f18,f20,f21,"
-        "f62,f184,f227,f235,f236,f237,f238,f241,f242"
+        "f62,f184,f227,f229,f230,f232,f234,f235,f236,f237,f238,f241,f242"
     )
     bonds = []
     seen_codes = set()
@@ -263,6 +324,10 @@ def fetch_eastmoney_realtime() -> Tuple[List[Dict[str, Any]], int, str]:
                     "convert_value": _to_float(row.get("f236")),
                     "premium_rt": _to_float(row.get("f237")),
                     "pure_bond_value": _to_float(row.get("f227")),
+                    "stock_price_em": _to_float(row.get("f229")),
+                    "stock_change_pct": _to_float(row.get("f230")),
+                    "stock_code_em": str(row.get("f232") or "").strip(),
+                    "stock_name_em": str(row.get("f234") or "").strip(),
                     "est_remaining_em": est_rem,
                 })
 
@@ -910,13 +975,21 @@ def run_full_fetch(
     meta_map = fetch_eastmoney_cb_meta(all_codes)
 
     bond_to_stock: Dict[str, Tuple[str, str, str]] = {}
+    missing_stk_pct_codes: List[str] = []
     for b in active_bonds:
         code = b["bond_code"]
         rd = redeem_map.get(code, {})
         mt = meta_map.get(code, {})
-        sc = rd.get("stock_code") or mt.get("stock_code") or ""
-        sn = rd.get("stock_name") or mt.get("stock_name") or ""
+        sc = b.get("stock_code_em") or rd.get("stock_code") or mt.get("stock_code") or ""
+        sn = b.get("stock_name_em") or rd.get("stock_name") or mt.get("stock_name") or ""
         bond_to_stock[code] = (sc, b["bond_name"], sn)
+        if sc and b.get("stock_change_pct") is None:
+            missing_stk_pct_codes.append(sc)
+
+    stock_quote_map: Dict[str, Tuple[Optional[float], Optional[float]]] = {}
+    if missing_stk_pct_codes:
+        log(f"4.5/7 补充抓取 {len(set(missing_stk_pct_codes))} 只正股实时涨跌幅...")
+        stock_quote_map = fetch_stock_quotes_batch(missing_stk_pct_codes)
 
     log("5/7 抓取最新转债公告并补算缺失强赎/下修天数...")
     ann_items = fetch_announcements(bond_to_stock)
@@ -984,11 +1057,14 @@ def run_full_fetch(
         days_to_convert = _days_between_today(convert_dt)
         in_convert_period = days_to_convert is not None and days_to_convert <= 0
 
-        stock_code = rd.get("stock_code") or mt.get("stock_code") or ""
-        stock_name = rd.get("stock_name") or mt.get("stock_name") or ""
+        stock_code = b.get("stock_code_em") or rd.get("stock_code") or mt.get("stock_code") or ""
+        stock_name = b.get("stock_name_em") or rd.get("stock_name") or mt.get("stock_name") or ""
+
+        sq_price, sq_pct = stock_quote_map.get(stock_code, (None, None))
+        sprice = b.get("stock_price_em") if b.get("stock_price_em") is not None else (sq_price if sq_price is not None else rd.get("stock_price"))
+        stock_change_pct = b.get("stock_change_pct") if b.get("stock_change_pct") is not None else sq_pct
 
         conv_price = b["convert_price"] or rd.get("convert_price") or mt.get("transfer_price")
-        sprice = rd.get("stock_price")
         conv_val = b["convert_value"]
         if conv_val is None:
             if sprice and conv_price and conv_price > 0:
@@ -1018,6 +1094,7 @@ def run_full_fetch(
             "stock_code": stock_code,
             "stock_name": stock_name,
             "stock_price": sprice,
+            "stock_change_pct": round(stock_change_pct, 2) if stock_change_pct is not None else None,
             "price": b["price"],
             "change_pct": b["change_pct"],
             "volume": b["volume"],

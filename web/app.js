@@ -20,7 +20,8 @@
     { key: "remaining_scale", label: "剩余规模余额(亿)", defaultDir: "asc" },
     { key: "actual_float_scale", label: "实际流通余额(亿)", defaultDir: "asc" },
     { key: "price", label: "现价(元)", defaultDir: "asc" },
-    { key: "change_pct", label: "涨跌幅(%)", defaultDir: "desc" },
+    { key: "change_pct", label: "转债涨跌幅(%)", defaultDir: "desc" },
+    { key: "stock_change_pct", label: "正股涨跌幅(%)", defaultDir: "desc" },
     { key: "turnover_rt", label: "换手率(%)", defaultDir: "desc" },
     { key: "risk_score", label: "潜在风险评分", defaultDir: "desc" },
   ];
@@ -630,7 +631,7 @@
   function renderBondsView() {
     const tbody = $("bondsTbody");
     if (!state.snapshot || !state.snapshot.bonds?.length) {
-      tbody.innerHTML = `<tr><td colspan="13" class="empty-cell">服务器暂无当日快照，正在自动抓取中...</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="14" class="empty-cell">服务器暂无当日快照，正在自动抓取中...</td></tr>`;
       return;
     }
 
@@ -721,7 +722,7 @@
     });
 
     if (!rows.length) {
-      tbody.innerHTML = `<tr><td colspan="13" class="empty-cell">当前筛选条件下暂无匹配转债</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="14" class="empty-cell">当前筛选条件下暂无匹配转债</td></tr>`;
       $("tableCountInfo").textContent = `显示 0 / 入选 ${ranked.length} 只`;
       return;
     }
@@ -731,6 +732,7 @@
 
     tbody.innerHTML = rows.map((b) => {
       const chgCls = (b.change_pct ?? 0) > 0 ? "c-up" : (b.change_pct ?? 0) < 0 ? "c-down" : "muted";
+      const stkChgCls = (b.stock_change_pct ?? 0) > 0 ? "c-up" : (b.stock_change_pct ?? 0) < 0 ? "c-down" : "muted";
       const infCls = (b.net_inflow_wan ?? 0) > 0 ? "c-up" : (b.net_inflow_wan ?? 0) < 0 ? "c-down" : "muted";
       const premCls = (b.premium_rt ?? 0) < 0 ? "c-down" : (b.premium_rt ?? 0) >= 60 ? "c-warn" : "";
       const fl = getEffectiveFloat(b);
@@ -774,6 +776,10 @@
           <td class="num">
             <div class="val-main ${chgCls}">${fmtNum(b.price, 2)}</div>
             <div class="val-sub ${chgCls}">${fmtSigned(b.change_pct, 2, "%")}</div>
+          </td>
+          <td class="num">
+            <div class="val-main ${stkChgCls}">${fmtSigned(b.stock_change_pct, 2, "%")}</div>
+            <div class="val-sub">正股 ${fmtNum(b.stock_price, 2)}</div>
           </td>
           <td class="num">
             <div class="val-main">${fmtVol(b.volume)}</div>
@@ -822,7 +828,7 @@
     } else {
       $("drawerRating").hidden = true;
     }
-    $("drawerSub").textContent = `正股 ${b.stock_name || "--"}(${b.stock_code || "--"}) · 现价 ${fmtNum(b.price, 2)} (${fmtSigned(b.change_pct, 2, "%")}) · 溢价率 ${fmtNum(b.premium_rt, 2, "%")}`;
+    $("drawerSub").textContent = `正股 ${b.stock_name || "--"}(${b.stock_code || "--"}) ${fmtNum(b.stock_price, 2)} (${fmtSigned(b.stock_change_pct, 2, "%")}) · 转债 ${fmtNum(b.price, 2)} (${fmtSigned(b.change_pct, 2, "%")}) · 溢价 ${fmtNum(b.premium_rt, 2, "%")}`;
 
     // 3 Clause Tiles: Convert Date / Redeem / Adjust
     const convSub = b.days_to_convert > 0 ? `距转股还有 ${b.days_to_convert} 天` : "已进入转股期";
@@ -1075,8 +1081,8 @@
     const bonds = state.rankedBonds || [];
     if (!bonds.length) return showToast("暂无数据可导出");
     const headers = [
-      "当前排名", "综合评分", "转债代码", "转债简称", "正股简称", "评级", "现价", "涨跌幅(%)",
-      "成交量(手)", "成交额(万)", "换手率(%)", "资金净流入(万)", "净流入占比(%)", "溢价率(%)", "双低值",
+      "当前排名", "综合评分", "转债代码", "转债简称", "正股简称", "评级", "现价", "转债涨跌幅(%)",
+      "正股现价", "正股涨跌幅(%)", "成交量(手)", "成交额(万)", "换手率(%)", "资金净流入(万)", "净流入占比(%)", "溢价率(%)", "双低值",
       "转股日期", "强赎状态", "强赎满足天数", "下修状态", "下修满足天数", "剩余规模(亿)", "实际流通(亿)",
       "潜在风险", "我的标签", "我的标注",
     ];
@@ -1086,7 +1092,8 @@
       const fl = getEffectiveFloat(b);
       lines.push([
         b._display_rank, b._score ?? "", b.bond_code, b.bond_name, b.stock_name || "", b.rating || "",
-        b.price ?? "", b.change_pct ?? "", b.volume ?? "", b.amount_wan ?? "", b.turnover_rt ?? "",
+        b.price ?? "", b.change_pct ?? "", b.stock_price ?? "", b.stock_change_pct ?? "",
+        b.volume ?? "", b.amount_wan ?? "", b.turnover_rt ?? "",
         b.net_inflow_wan ?? "", b.net_inflow_ratio ?? "", b.premium_rt ?? "", getMetricVal(b, "dblow") ?? "",
         b.convert_dt || "", b.redeem_status || "", `${b.redeem_real_days || 0}/${b.redeem_count_days || 15}`,
         b.adjust_status || "", `${b.adjust_real_days || 0}/${b.adjust_count_days || 15}`,
