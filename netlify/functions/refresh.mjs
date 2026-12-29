@@ -136,24 +136,55 @@ async function fetchTextGBK(url, extraHeaders = {}, timeoutMs = 7000) {
 async function fetchQuotes() {
   const fields =
     "f2,f3,f5,f6,f8,f12,f13,f14,f20,f62,f184,f227,f229,f230,f232,f234,f235,f236,f237";
+  const fetchEmPage = (pn, timeoutMs = 3200) =>
+    fetchJson(
+      `https://push2.eastmoney.com/api/qt/clist/get?pn=${pn}&pz=100&po=1&np=1&ut=bd1d9ddb04089700cf9c27f6f7426281&fltt=2&invt=2&fid=f5&fs=b:MK0354&fields=${fields}`,
+      { headers: { Referer: "https://quote.eastmoney.com/" } },
+      timeoutMs
+    ).catch(() => null);
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
   try {
-    const seen = new Set();
-    const bonds = [];
-    let total = 0;
-    // Fetch in 2 gentle parallel pairs ([1,2] then [3,4]) to cut cross-ocean latency in half without bursting
-    for (const pair of [[1, 2], [3, 4]]) {
-      const results = await Promise.all(
-        pair.map((pn) =>
-          fetchJson(
-            `https://push2.eastmoney.com/api/qt/clist/get?pn=${pn}&pz=100&po=1&np=1&ut=bd1d9ddb04089700cf9c27f6f7426281&fltt=2&invt=2&fid=f5&fs=b:MK0354&fields=${fields}`,
-            { headers: { Referer: "https://quote.eastmoney.com/" } },
-            4500
-          ).catch(() => null)
-        )
-      );
-      for (const res of results) {
+    // Step A: Fetch page 1 first (warms TLS/keep-alive and reveals exact total count)
+    let p1 = await fetchEmPage(1, 3500);
+    if (!p1?.data?.diff?.length) {
+      await sleep(200);
+      p1 = await fetchEmPage(1, 3000);
+    }
+
+    if (p1?.data?.diff?.length) {
+      const total = toInt(p1.data.total, 0);
+      const totalPages = Math.min(5, Math.max(1, Math.ceil((total || 320) / 100)));
+      const pageResults = new Map([[1, p1]]);
+
+      // Step B: Stagger remaining pages (250ms apart) so they overlap without triggering anti-burst drops
+      const restPages = [];
+      for (let pn = 2; pn <= totalPages; pn++) restPages.push(pn);
+      if (restPages.length) {
+        const restRes = await Promise.all(
+          restPages.map(async (pn, i) => {
+            if (i > 0) await sleep(i * 250);
+            return [pn, await fetchEmPage(pn, 3200)];
+          })
+        );
+        const failedPages = [];
+        for (const [pn, res] of restRes) {
+          if (res?.data?.diff?.length) pageResults.set(pn, res);
+          else failedPages.push(pn);
+        }
+        // Step C: Retry any single dropped page gently
+        for (const pn of failedPages) {
+          await sleep(180);
+          const retryRes = await fetchEmPage(pn, 2800);
+          if (retryRes?.data?.diff?.length) pageResults.set(pn, retryRes);
+        }
+      }
+
+      const seen = new Set();
+      const bonds = [];
+      for (let pn = 1; pn <= totalPages; pn++) {
+        const res = pageResults.get(pn);
         if (!res?.data?.diff?.length) continue;
-        if (!total && res.data.total) total = toInt(res.data.total, 0);
         for (const r of res.data.diff) {
           const code = String(r.f12 || "").trim();
           if (!code || seen.has(code)) continue;
@@ -184,11 +215,10 @@ async function fetchQuotes() {
           });
         }
       }
-      if (total && bonds.length >= total) break;
-    }
-    if (bonds.length >= 150) {
-      bonds.sort((a, b) => (b.volume || 0) - (a.volume || 0) || (b.amount_wan || 0) - (a.amount_wan || 0));
-      return { bonds, total: total || bonds.length, source: "eastmoney" };
+      if (bonds.length >= 180) {
+        bonds.sort((a, b) => (b.volume || 0) - (a.volume || 0) || (b.amount_wan || 0) - (a.amount_wan || 0));
+        return { bonds, total: total || bonds.length, source: "eastmoney" };
+      }
     }
   } catch {
     // Fallback to Sina below
