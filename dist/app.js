@@ -6,10 +6,10 @@
   const THEME_KEY = "cb_radar_theme_v2";
   const DENSITY_KEY = "cb_radar_density_v2";
 
-  // 15 Metrics (including NEW convert date countdown & downward-revision days!)
+  // 16 Metrics (money-based turnover amount first, plus stock change%, convert date & downward-revision days)
   const METRICS = [
+    { key: "amount_wan", label: "成交额(元/万/亿)", defaultDir: "desc" },
     { key: "volume", label: "成交量(手)", defaultDir: "desc" },
-    { key: "amount_wan", label: "成交额(万)", defaultDir: "desc" },
     { key: "net_inflow_wan", label: "主力资金净流入(万)", defaultDir: "desc" },
     { key: "net_inflow_ratio", label: "净流入占比(%)", defaultDir: "desc" },
     { key: "premium_rt", label: "转股溢价率(%)", defaultDir: "asc" },
@@ -30,10 +30,10 @@
   const BUILTIN_RULES = [
     {
       id: "builtin_volume_50",
-      name: "成交量前 50（默认）",
+      name: "成交额前 50（默认）",
       mode: "multi",
       limit: 50,
-      sortItems: [{ metric: "volume", dir: "desc", weight: 100 }],
+      sortItems: [{ metric: "amount_wan", dir: "desc", weight: 100 }],
       filters: [],
       excludeRedeemed: false,
       excludeHighRisk: false,
@@ -48,7 +48,7 @@
       limit: 50,
       sortItems: [
         { metric: "net_inflow_wan", dir: "desc", weight: 70 },
-        { metric: "volume", dir: "desc", weight: 30 },
+        { metric: "amount_wan", dir: "desc", weight: 30 },
       ],
       filters: [],
       excludeRedeemed: false,
@@ -138,7 +138,7 @@
       limit: 50,
       sortItems: [
         { metric: "net_inflow_wan", dir: "desc", weight: 40 },
-        { metric: "volume", dir: "desc", weight: 30 },
+        { metric: "amount_wan", dir: "desc", weight: 30 },
         { metric: "premium_rt", dir: "asc", weight: 30 },
       ],
       filters: [],
@@ -166,10 +166,10 @@
     },
     {
       id: "builtin_all_market",
-      name: "全市场全部转债（按成交量）",
+      name: "全市场全部转债（按成交额）",
       mode: "multi",
       limit: 0,
-      sortItems: [{ metric: "volume", dir: "desc", weight: 100 }],
+      sortItems: [{ metric: "amount_wan", dir: "desc", weight: 100 }],
       filters: [],
       excludeRedeemed: false,
       excludeHighRisk: false,
@@ -189,6 +189,15 @@
     }
   };
 
+  function loadActiveRule() {
+    const saved = loadLS(ACTIVE_RULE_KEY, null);
+    if (saved?.builtin && saved.id) {
+      const fresh = BUILTIN_RULES.find((r) => r.id === saved.id);
+      if (fresh) return clone(fresh);
+    }
+    return saved || clone(BUILTIN_RULES[0]);
+  }
+
   const state = {
     activeTab: "bonds",
     staticMode: false,
@@ -207,7 +216,7 @@
     annSearch: "",
     annotations: loadLS(STORAGE_KEY, {}),
     savedRules: loadLS(SAVED_RULES_KEY, []),
-    activeRule: loadLS(ACTIVE_RULE_KEY, clone(BUILTIN_RULES[0])),
+    activeRule: loadActiveRule(),
     floatCaliber: localStorage.getItem(FLOAT_CALIBER_KEY) || "major",
     theme: localStorage.getItem(THEME_KEY) || "light",
     compact: localStorage.getItem(DENSITY_KEY) === "1",
@@ -250,7 +259,10 @@
 
   function fmtAmt(wan) {
     if (wan === null || wan === undefined) return "--";
-    return Math.abs(wan) >= 10000 ? (wan / 10000).toFixed(2) + "亿" : Number(wan).toFixed(0) + "万";
+    const n = Number(wan);
+    if (Math.abs(n) >= 10000) return (n / 10000).toFixed(2) + "亿";
+    if (Math.abs(n) >= 1000) return n.toFixed(0) + "万";
+    return n.toFixed(1) + "万";
   }
 
   let toastTimer = null;
@@ -342,7 +354,7 @@
       return true;
     });
 
-    const items = rule.sortItems?.length ? rule.sortItems : [{ metric: "volume", dir: "desc", weight: 100 }];
+    const items = rule.sortItems?.length ? rule.sortItems : [{ metric: "amount_wan", dir: "desc", weight: 100 }];
 
     let ranked;
     if (rule.mode === "weighted") {
@@ -377,7 +389,7 @@
           if (vb === null) return -1;
           if (va !== vb) return it.dir === "asc" ? va - vb : vb - va;
         }
-        return (b.volume || 0) - (a.volume || 0);
+        return (b.amount_wan || 0) - (a.amount_wan || 0);
       });
     }
 
@@ -945,8 +957,8 @@
             <div class="val-sub">正股 ${fmtNum(b.stock_price, 2)}</div>
           </td>
           <td class="num">
-            <div class="val-main">${fmtVol(b.volume)}</div>
-            <div class="val-sub">${fmtAmt(b.amount_wan)} · 换${fmtNum(b.turnover_rt, 0, "%")}</div>
+            <div class="val-main">${fmtAmt(b.amount_wan)}</div>
+            <div class="val-sub">换手 ${fmtNum(b.turnover_rt, 1, "%")}</div>
           </td>
           <td class="num">
             <div class="val-main ${infCls}">${fmtSigned(b.net_inflow_wan, 1)}</div>
@@ -1157,7 +1169,7 @@
   // ---------- Custom Rule Builder Modal ----------
   function openRuleModal() {
     state.draftRule = clone(state.activeRule);
-    if (!state.draftRule.sortItems?.length) state.draftRule.sortItems = [{ metric: "volume", dir: "desc", weight: 100 }];
+    if (!state.draftRule.sortItems?.length) state.draftRule.sortItems = [{ metric: "amount_wan", dir: "desc", weight: 100 }];
     if (!state.draftRule.filters) state.draftRule.filters = [];
     $("ruleSaveName").value = state.draftRule.builtin ? "" : (state.draftRule.name || "");
     renderRuleModalContent();
@@ -1245,7 +1257,7 @@
     if (!bonds.length) return showToast("暂无数据可导出");
     const headers = [
       "当前排名", "综合评分", "转债代码", "转债简称", "正股简称", "评级", "现价", "转债涨跌幅(%)",
-      "正股现价", "正股涨跌幅(%)", "成交量(手)", "成交额(万)", "换手率(%)", "资金净流入(万)", "净流入占比(%)", "溢价率(%)", "双低值",
+      "正股现价", "正股涨跌幅(%)", "成交额(万)", "成交量(手)", "换手率(%)", "资金净流入(万)", "净流入占比(%)", "溢价率(%)", "双低值",
       "转股日期", "强赎状态", "强赎满足天数", "下修状态", "下修满足天数", "剩余规模(亿)", "实际流通(亿)",
       "潜在风险", "我的标签", "我的标注",
     ];
@@ -1256,7 +1268,7 @@
       lines.push([
         b._display_rank, b._score ?? "", b.bond_code, b.bond_name, b.stock_name || "", b.rating || "",
         b.price ?? "", b.change_pct ?? "", b.stock_price ?? "", b.stock_change_pct ?? "",
-        b.volume ?? "", b.amount_wan ?? "", b.turnover_rt ?? "",
+        b.amount_wan ?? "", b.volume ?? "", b.turnover_rt ?? "",
         b.net_inflow_wan ?? "", b.net_inflow_ratio ?? "", b.premium_rt ?? "", getMetricVal(b, "dblow") ?? "",
         b.convert_dt || "", b.redeem_status || "", `${b.redeem_real_days || 0}/${b.redeem_count_days || 15}`,
         b.adjust_status || "", `${b.adjust_real_days || 0}/${b.adjust_count_days || 15}`,
@@ -1408,7 +1420,7 @@
       const f = getAllRules().find((r) => r.id === e.target.value);
       if (f) applyRule(f, `已切换规则：${f.name}`);
     });
-    $("resetRuleBtn").addEventListener("click", () => applyRule(BUILTIN_RULES[0], "已恢复默认（成交量前 50）"));
+    $("resetRuleBtn").addEventListener("click", () => applyRule(BUILTIN_RULES[0], "已恢复默认（成交额前 50）"));
     $("openRuleModalBtn").addEventListener("click", openRuleModal);
     $("closeRuleModal").addEventListener("click", () => ($("ruleModal").hidden = true));
     $("cancelRuleBtn").addEventListener("click", () => ($("ruleModal").hidden = true));

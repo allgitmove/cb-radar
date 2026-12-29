@@ -114,7 +114,7 @@
           <div class="deck-group">
             <span class="deck-label">选债规则</span>
             <select class="ctrl-select ctrl-rule" id="rulePresetSelect" title="快速切换选债与排序模板"></select>
-            <span class="rule-formula-chip" id="ruleSummaryText">成交量 ↓ · 取前 50 只</span>
+            <span class="rule-formula-chip" id="ruleSummaryText">成交额 ↓ · 取前 50 只</span>
           </div>
           <div class="deck-group">
             <select class="ctrl-select" id="floatCaliberSelect" title="切换实际流通余额口径">
@@ -163,7 +163,7 @@
                 <th class="sticky-name">转债 / 正股</th>
                 <th class="sortable num" data-sort="price">现价 / 涨跌</th>
                 <th class="sortable num" data-sort="stock_change_pct">正股涨幅</th>
-                <th class="sortable num" data-sort="volume">成交量 / 换手</th>
+                <th class="sortable num" data-sort="amount_wan">成交额 / 换手</th>
                 <th class="sortable num" data-sort="net_inflow_wan">资金净流入(万)</th>
                 <th class="sortable num" data-sort="premium_rt">溢价率 / 双低</th>
                 <th class="sortable" data-sort="days_to_convert">转股日期</th>
@@ -302,7 +302,7 @@
       <div class="modal-header">
         <div>
           <h2>自定义排序与选债规则</h2>
-          <p class="modal-sub">支持全部 15 个核心指标（含转股日期与满足下修天数），全市场实时重排。</p>
+          <p class="modal-sub">支持全部 16 个核心指标（含正股涨幅、转股日期与满足下修天数），全市场实时重排。</p>
         </div>
         <button class="icon-close" id="closeRuleModal" aria-label="关闭">&times;</button>
       </div>

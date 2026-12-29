@@ -146,7 +146,7 @@ async function fetchEastmoneyPush2() {
     if (left < 700) return null;
     try {
       return await fetchJson(
-        `https://${host}/api/qt/clist/get?pn=${pn}&pz=100&po=1&np=1&ut=bd1d9ddb04089700cf9c27f6f7426281&fltt=2&invt=2&fid=f5&fs=b:MK0354&fields=${fields}`,
+        `https://${host}/api/qt/clist/get?pn=${pn}&pz=100&po=1&np=1&ut=bd1d9ddb04089700cf9c27f6f7426281&fltt=2&invt=2&fid=f6&fs=b:MK0354&fields=${fields}`,
         { headers: { Referer: "https://quote.eastmoney.com/" } },
         Math.min(4000, left)
       );
@@ -234,7 +234,7 @@ async function fetchSinaQuotes() {
   const pages = await Promise.all(
     [1, 2, 3, 4, 5].map((pg) =>
       fetchJson(
-        `https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHQNodeDataSimple?page=${pg}&num=80&sort=volume&asc=0&node=hskzz_z`,
+        `https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHQNodeDataSimple?page=${pg}&num=80&sort=amount&asc=0&node=hskzz_z`,
         { headers: { Referer: "https://vip.stock.finance.sina.com.cn/" } },
         6000
       ).catch(() => [])
@@ -282,24 +282,24 @@ async function fetchQuotes() {
   ]);
 
   if (emRes.bonds.length >= 250) {
-    emRes.bonds.sort((a, b) => (b.volume || 0) - (a.volume || 0) || (b.amount_wan || 0) - (a.amount_wan || 0));
+    emRes.bonds.sort((a, b) => (b.amount_wan || 0) - (a.amount_wan || 0) || (b.volume || 0) - (a.volume || 0));
     return { bonds: emRes.bonds, total: emRes.total || emRes.bonds.length, source: "eastmoney", emErr: "" };
   }
 
-  // If Eastmoney returned partial pages (e.g., Top 100-200 by volume), merge rich EM fields into Sina full list
+  // If Eastmoney returned partial pages (e.g., Top 100-200 by turnover amount), merge rich EM fields into Sina full list
   if (emRes.bonds.length > 0 && sinaBonds.length > 0) {
     const emMap = new Map(emRes.bonds.map((b) => [b.bond_code, b]));
     const merged = sinaBonds.map((sb) => emMap.get(sb.bond_code) || sb);
-    merged.sort((a, b) => (b.volume || 0) - (a.volume || 0) || (b.amount_wan || 0) - (a.amount_wan || 0));
+    merged.sort((a, b) => (b.amount_wan || 0) - (a.amount_wan || 0) || (b.volume || 0) - (a.volume || 0));
     return { bonds: merged, total: merged.length, source: "eastmoney+sina", emErr: emRes.err };
   }
 
   if (emRes.bonds.length > 0) {
-    emRes.bonds.sort((a, b) => (b.volume || 0) - (a.volume || 0) || (b.amount_wan || 0) - (a.amount_wan || 0));
+    emRes.bonds.sort((a, b) => (b.amount_wan || 0) - (a.amount_wan || 0) || (b.volume || 0) - (a.volume || 0));
     return { bonds: emRes.bonds, total: emRes.total || emRes.bonds.length, source: "eastmoney_partial", emErr: emRes.err };
   }
 
-  sinaBonds.sort((a, b) => (b.volume || 0) - (a.volume || 0) || (b.amount_wan || 0) - (a.amount_wan || 0));
+  sinaBonds.sort((a, b) => (b.amount_wan || 0) - (a.amount_wan || 0) || (b.volume || 0) - (a.volume || 0));
   return { bonds: sinaBonds, total: sinaBonds.length, source: "sina_fallback", emErr: emRes.err };
 }
 

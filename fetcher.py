@@ -168,7 +168,7 @@ def fetch_sina_realtime_fallback() -> Tuple[List[Dict[str, Any]], int]:
     for page in range(1, 7):
         url = (
             "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
-            f"Market_Center.getHQNodeDataSimple?page={page}&num=80&sort=volume&asc=0&node=hskzz_z"
+            f"Market_Center.getHQNodeDataSimple?page={page}&num=80&sort=amount&asc=0&node=hskzz_z"
         )
         rows = _http_json(url, {"Referer": "https://vip.stock.finance.sina.com.cn/"}, retries=2)
         if not rows or not isinstance(rows, list):
@@ -203,7 +203,7 @@ def fetch_sina_realtime_fallback() -> Tuple[List[Dict[str, Any]], int]:
         if len(rows) < 80:
             break
         time.sleep(0.12)
-    bonds.sort(key=lambda x: (x["volume"] or 0, x["amount_wan"] or 0), reverse=True)
+    bonds.sort(key=lambda x: (x["amount_wan"] or 0, x["volume"] or 0), reverse=True)
     return bonds, len(bonds)
 
 
@@ -283,7 +283,7 @@ def fetch_eastmoney_realtime() -> Tuple[List[Dict[str, Any]], int, str]:
                 "https://push2.eastmoney.com/api/qt/clist/get"
                 f"?pn={pn}&pz=100&po=1&np=1"
                 "&ut=bd1d9ddb04089700cf9c27f6f7426281&fltt=2&invt=2"
-                f"&fid=f5&fs=b:MK0354&fields={fields}"
+                f"&fid=f6&fs=b:MK0354&fields={fields}"
             )
             if pn > 1:
                 time.sleep(0.35)
@@ -335,7 +335,7 @@ def fetch_eastmoney_realtime() -> Tuple[List[Dict[str, Any]], int, str]:
                 break
 
         if bonds:
-            bonds.sort(key=lambda x: (x["volume"] or 0, x["amount_wan"] or 0), reverse=True)
+            bonds.sort(key=lambda x: (x["amount_wan"] or 0, x["volume"] or 0), reverse=True)
             return bonds, total or len(bonds), "eastmoney"
     except Exception:
         pass
