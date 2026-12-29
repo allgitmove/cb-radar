@@ -215,6 +215,8 @@
     rankedBonds: [],
     holderBaseline: {},
     inflowBaseline: {},
+    liveSnapshot: null,
+    liveAnnouncements: null,
     liveRefreshing: false,
     editingBondCode: null,
     pollTimer: null,
@@ -564,6 +566,7 @@
         throw new Error(res?.error || "未获取到最新数据");
       }
       const mergedSnap = mergeBaselineIntoLiveSnapshot(res.snapshot);
+      state.liveSnapshot = mergedSnap;
       state.snapshot = mergedSnap;
       state.selectedDate = mergedSnap.trade_date;
 
@@ -579,13 +582,13 @@
       ];
 
       if (Array.isArray(res.announcements) && res.announcements.length) {
-        state.announcements = res.announcements;
+        state.liveAnnouncements = res.announcements;
       }
 
       try {
         sessionStorage.setItem("cb_radar_live_snap_v1", JSON.stringify({
           snapshot: mergedSnap,
-          announcements: state.announcements,
+          announcements: state.liveAnnouncements || [],
         }));
       } catch {
         // Ignore sessionStorage quota limits
@@ -594,8 +597,7 @@
       renderDateSelect();
       renderRuleBar();
       renderBondsView();
-      renderAnnouncementsView();
-      updateAnnRiskBadge();
+      await loadAnnouncements();
 
       const secStr = res.elapsed_ms ? `（${(res.elapsed_ms / 1000).toFixed(1)}秒）` : "";
       showToast(`已实时更新 ${mergedSnap.bonds.length} 只可转债${res.cached ? "（15秒缓存）" : secStr}`);
@@ -618,6 +620,19 @@
   async function loadSnapshot(dateStr = "") {
     let data;
     if (state.staticMode) {
+      if (!state.liveSnapshot) {
+        try {
+          const cached = JSON.parse(sessionStorage.getItem("cb_radar_live_snap_v1") || "null");
+          if (cached?.snapshot?.fetched_at) {
+            state.liveSnapshot = cached.snapshot;
+            if (Array.isArray(cached.announcements) && cached.announcements.length) {
+              state.liveAnnouncements = cached.announcements;
+            }
+          }
+        } catch {
+          // Ignore
+        }
+      }
       const dates = await apiGet("./data/dates.json").catch(() => []);
       const url = dateStr ? `./data/snapshots/${encodeURIComponent(dateStr)}.json` : "./data/latest.json";
       const snap = await apiGet(url).catch(() => null);
@@ -632,19 +647,17 @@
       state.selectedDate = state.snapshot.trade_date;
       cacheHolderBaseline(state.snapshot);
     }
-    // In static mode on initial load, if user already refreshed live in this session for today, restore it
-    if (state.staticMode && !dateStr) {
-      try {
-        const cached = JSON.parse(sessionStorage.getItem("cb_radar_live_snap_v1") || "null");
-        if (cached?.snapshot?.fetched_at && (!state.snapshot || cached.snapshot.fetched_at > state.snapshot.fetched_at)) {
-          state.snapshot = cached.snapshot;
-          state.selectedDate = cached.snapshot.trade_date;
-          if (Array.isArray(cached.announcements) && cached.announcements.length) {
-            state.announcements = cached.announcements;
-          }
-        }
-      } catch {
-        // Ignore
+    // In static mode, preserve live-refreshed snapshot across reloads & date selector switches
+    if (state.staticMode && state.liveSnapshot) {
+      const ls = state.liveSnapshot;
+      const filteredDates = (state.dates || []).filter((d) => d.trade_date !== ls.trade_date);
+      state.dates = [
+        { trade_date: ls.trade_date, fetched_at: ls.fetched_at, total_market_count: ls.total_market_count },
+        ...filteredDates,
+      ];
+      if ((!dateStr || dateStr === ls.trade_date) && (!state.snapshot || ls.fetched_at > state.snapshot.fetched_at)) {
+        state.snapshot = ls;
+        state.selectedDate = ls.trade_date;
       }
     }
     renderDateSelect();
@@ -655,8 +668,12 @@
   async function loadAnnouncements() {
     let items = [];
     if (state.staticMode) {
-      const all = await apiGet("./data/announcements.json").catch(() => ({ items: [] }));
-      items = all.items || [];
+      if (state.liveAnnouncements?.length) {
+        items = [...state.liveAnnouncements];
+      } else {
+        const all = await apiGet("./data/announcements.json").catch(() => ({ items: [] }));
+        items = all.items || [];
+      }
       if (state.annScope === "top50" && state.rankedBonds.length) {
         const curSet = new Set(state.rankedBonds.slice(0, 120).map((b) => b.bond_code));
         items = items.filter((a) => curSet.has(a.bond_code));
